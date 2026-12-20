@@ -186,6 +186,12 @@ async def api_copy(req: CopyRequest) -> CopyResponse:
             detail=f"Destination '{req.destination}' already exists",
         )
 
+    if destination.is_relative_to(source):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Destination cannot be inside the source",
+        )
+
     # Copy project files (excluding .git, caches, sensitive files)
     try:
         shutil.copytree(source, destination, ignore=_ignore_fn)
@@ -336,6 +342,12 @@ async def api_merge(req: MergeRequest) -> MergeResponse:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=f"Output path '{req.output}' already exists",
+        )
+
+    if output.is_relative_to(primary) or output.is_relative_to(secondary):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Output path cannot be inside a source",
         )
 
     # Step 1: Copy primary project to output
