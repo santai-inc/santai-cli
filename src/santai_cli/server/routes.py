@@ -209,12 +209,28 @@ async def api_copy(req: CopyRequest) -> CopyResponse:
 # ---------------------------------------------------------------------------
 
 
+_CHERRY_PICK_EXCLUDED = IGNORED_DIRECTORIES | SENSITIVE_FILES
+
+
+def _check_cherry_pick_path(root: Path, path: Path) -> Path:
+    resolved = path.resolve()
+    if not path.is_relative_to(root) or not resolved.is_relative_to(root):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Path is outside the project")
+    if any(
+        part.lower() in _CHERRY_PICK_EXCLUDED
+        for candidate in (path, resolved)
+        for part in candidate.relative_to(root).parts
+    ):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Path is protected")
+    return resolved
+
+
 def _resolve_cherry_pick_target(source_root: Path, target_arg: str) -> Path | None:
     """Resolve a target argument to a real path inside the source project."""
     # Direct relative path
-    candidate = source_root / target_arg
+    candidate = _check_cherry_pick_path(source_root, source_root / target_arg)
     if candidate.exists():
-        return candidate.resolve()
+        return candidate
 
     # Search santai directories for a filename match
     name = Path(target_arg).name
@@ -224,7 +240,7 @@ def _resolve_cherry_pick_target(source_root: Path, target_arg: str) -> Path | No
             continue
         for match in dir_path.rglob(name):
             if match.exists():
-                return match.resolve()
+                return _check_cherry_pick_path(source_root, match)
 
     return None
 
@@ -239,9 +255,12 @@ def _collect_files(base: Path, target: Path) -> list[Path]:
 
     files: list[Path] = []
     for dirpath, dirnames, filenames in os.walk(target):
-        dirnames[:] = [d for d in dirnames if d not in IGNORED_DIRECTORIES]
+        dirnames[:] = [d for d in dirnames if d.lower() not in _CHERRY_PICK_EXCLUDED]
         for fname in filenames:
+            if fname.lower() in _CHERRY_PICK_EXCLUDED:
+                continue
             full = Path(dirpath) / fname
+            _check_cherry_pick_path(base, full)
             files.append(full.relative_to(base))
 
     files.sort()
@@ -298,6 +317,7 @@ async def api_cherry_pick(req: CherryPickRequest) -> CherryPickResponse:
     unique_files: list[Path] = []
     for f in all_files:
         if f not in seen:
+            _check_cherry_pick_path(destination, destination / f)
             seen.add(f)
             unique_files.append(f)
 
