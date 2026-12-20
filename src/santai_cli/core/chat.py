@@ -9,6 +9,7 @@ import asyncio
 import json
 import logging
 import re
+from collections import Counter
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -239,14 +240,38 @@ class ChatSession:
     # Each entry pairs the assistant's tool_calls with their results for one turn.
     tool_turns: list[dict[str, Any]] = field(default_factory=list)
     project_root: Path | None = None
+    _timeline: list[ChatMessage | dict[str, Any]] = field(
+        default_factory=list, init=False, repr=False, compare=False
+    )
+
+    def _sync_timeline(self) -> list[ChatMessage | dict[str, Any]]:
+        """Reconcile direct list edits, keeping known entries in order."""
+        entries = [*self.messages, *self.tool_turns]
+        remaining = Counter(map(id, entries))
+        timeline = []
+        for entry in self._timeline:
+            if remaining[id(entry)]:
+                timeline.append(entry)
+                remaining[id(entry)] -= 1
+        # Without recorded ordering, keep the legacy messages-before-tools order.
+        for entry in entries:
+            if remaining[id(entry)]:
+                timeline.append(entry)
+                remaining[id(entry)] -= 1
+        self._timeline = timeline
+        return timeline
 
     def add_user_message(self, content: str) -> None:
         """Add a user message to the conversation."""
-        self.messages.append(ChatMessage(role="user", content=content))
+        self._add_message(ChatMessage(role="user", content=content))
 
     def add_assistant_message(self, content: str) -> None:
         """Add an assistant response to the conversation."""
-        self.messages.append(ChatMessage(role="assistant", content=content))
+        self._add_message(ChatMessage(role="assistant", content=content))
+
+    def _add_message(self, message: ChatMessage) -> None:
+        self._sync_timeline().append(message)
+        self.messages.append(message)
 
     def add_tool_turn(
         self,
@@ -254,33 +279,34 @@ class ChatSession:
         results: list[tuple[str, dict[str, Any], str]],
     ) -> None:
         """Record one round of tool calls and their results."""
-        self.tool_turns.append(
-            {
-                "calls": tool_calls,
-                "results": [
-                    {
-                        "tool_name": name,
-                        "tool_use_id": inp.get("id", "unknown"),
-                        "content": content,
-                    }
-                    for name, inp, content in results
-                ],
-            }
-        )
+        turn = {
+            "calls": tool_calls,
+            "results": [
+                {
+                    "tool_name": name,
+                    "tool_use_id": inp.get("id", "unknown"),
+                    "content": content,
+                }
+                for name, inp, content in results
+            ],
+        }
+        self._sync_timeline().append(turn)
+        self.tool_turns.append(turn)
 
     def clear(self) -> None:
         """Clear conversation history (keeps system prompt)."""
         self.messages.clear()
         self.tool_turns.clear()
+        self._timeline.clear()
 
     def to_anthropic_messages(self) -> list[dict[str, Any]]:
         """Convert messages to Anthropic API format."""
-        msgs: list[dict[str, Any]] = [
-            {"role": m.role, "content": m.content}
-            for m in self.messages
-            if m.role in ("user", "assistant")
-        ]
-        for turn in self.tool_turns:
+        msgs: list[dict[str, Any]] = []
+        for turn in self._sync_timeline():
+            if isinstance(turn, ChatMessage):
+                if turn.role in ("user", "assistant"):
+                    msgs.append({"role": turn.role, "content": turn.content})
+                continue
             # Assistant message containing the tool_use blocks
             msgs.append(
                 {
@@ -317,12 +343,11 @@ class ChatSession:
         msgs: list[dict[str, Any]] = []
         if self.system_prompt:
             msgs.append({"role": "system", "content": self.system_prompt})
-        msgs.extend(
-            {"role": m.role, "content": m.content}
-            for m in self.messages
-            if m.role in ("user", "assistant")
-        )
-        for turn in self.tool_turns:
+        for turn in self._sync_timeline():
+            if isinstance(turn, ChatMessage):
+                if turn.role in ("user", "assistant"):
+                    msgs.append({"role": turn.role, "content": turn.content})
+                continue
             # Assistant message with tool_calls array
             msgs.append(
                 {
