@@ -209,12 +209,34 @@ async def api_copy(req: CopyRequest) -> CopyResponse:
 # ---------------------------------------------------------------------------
 
 
+_CHERRY_PICK_EXCLUDED = IGNORED_DIRECTORIES | SENSITIVE_FILES
+
+
+def _cherry_pick_path_error(root: Path, path: Path) -> str | None:
+    resolved = path.resolve()
+    if not path.is_relative_to(root) or not resolved.is_relative_to(root):
+        return "Path is outside the project"
+    if any(
+        part.lower() in _CHERRY_PICK_EXCLUDED
+        for candidate in (path, resolved)
+        for part in candidate.relative_to(root).parts
+    ):
+        return "Path is protected"
+    return None
+
+
+def _check_cherry_pick_path(root: Path, path: Path) -> Path:
+    if error := _cherry_pick_path_error(root, path):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, error)
+    return path.resolve()
+
+
 def _resolve_cherry_pick_target(source_root: Path, target_arg: str) -> Path | None:
     """Resolve a target argument to a real path inside the source project."""
     # Direct relative path
-    candidate = source_root / target_arg
+    candidate = _check_cherry_pick_path(source_root, source_root / target_arg)
     if candidate.exists():
-        return candidate.resolve()
+        return candidate
 
     # Search santai directories for a filename match
     name = Path(target_arg).name
@@ -223,7 +245,8 @@ def _resolve_cherry_pick_target(source_root: Path, target_arg: str) -> Path | No
         if not dir_path.is_dir():
             continue
         for match in dir_path.rglob(name):
-            if match.exists():
+            # A bare name can also match inside .git or a secret; keep looking.
+            if match.exists() and not _cherry_pick_path_error(source_root, match):
                 return match.resolve()
 
     return None
@@ -239,9 +262,12 @@ def _collect_files(base: Path, target: Path) -> list[Path]:
 
     files: list[Path] = []
     for dirpath, dirnames, filenames in os.walk(target):
-        dirnames[:] = [d for d in dirnames if d not in IGNORED_DIRECTORIES]
+        dirnames[:] = [d for d in dirnames if d.lower() not in _CHERRY_PICK_EXCLUDED]
         for fname in filenames:
             full = Path(dirpath) / fname
+            # Skip secrets and symlinks out of the project; don't fail the folder.
+            if _cherry_pick_path_error(base, full):
+                continue
             files.append(full.relative_to(base))
 
     files.sort()
@@ -298,6 +324,7 @@ async def api_cherry_pick(req: CherryPickRequest) -> CherryPickResponse:
     unique_files: list[Path] = []
     for f in all_files:
         if f not in seen:
+            _check_cherry_pick_path(destination, destination / f)
             seen.add(f)
             unique_files.append(f)
 
