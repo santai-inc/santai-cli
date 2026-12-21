@@ -212,17 +212,23 @@ async def api_copy(req: CopyRequest) -> CopyResponse:
 _CHERRY_PICK_EXCLUDED = IGNORED_DIRECTORIES | SENSITIVE_FILES
 
 
-def _check_cherry_pick_path(root: Path, path: Path) -> Path:
+def _cherry_pick_path_error(root: Path, path: Path) -> str | None:
     resolved = path.resolve()
     if not path.is_relative_to(root) or not resolved.is_relative_to(root):
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "Path is outside the project")
+        return "Path is outside the project"
     if any(
         part.lower() in _CHERRY_PICK_EXCLUDED
         for candidate in (path, resolved)
         for part in candidate.relative_to(root).parts
     ):
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "Path is protected")
-    return resolved
+        return "Path is protected"
+    return None
+
+
+def _check_cherry_pick_path(root: Path, path: Path) -> Path:
+    if error := _cherry_pick_path_error(root, path):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, error)
+    return path.resolve()
 
 
 def _resolve_cherry_pick_target(source_root: Path, target_arg: str) -> Path | None:
@@ -239,8 +245,9 @@ def _resolve_cherry_pick_target(source_root: Path, target_arg: str) -> Path | No
         if not dir_path.is_dir():
             continue
         for match in dir_path.rglob(name):
-            if match.exists():
-                return _check_cherry_pick_path(source_root, match)
+            # A bare name can also match inside .git or a secret; keep looking.
+            if match.exists() and not _cherry_pick_path_error(source_root, match):
+                return match.resolve()
 
     return None
 
@@ -257,10 +264,10 @@ def _collect_files(base: Path, target: Path) -> list[Path]:
     for dirpath, dirnames, filenames in os.walk(target):
         dirnames[:] = [d for d in dirnames if d.lower() not in _CHERRY_PICK_EXCLUDED]
         for fname in filenames:
-            if fname.lower() in _CHERRY_PICK_EXCLUDED:
-                continue
             full = Path(dirpath) / fname
-            _check_cherry_pick_path(base, full)
+            # Skip secrets and symlinks out of the project; don't fail the folder.
+            if _cherry_pick_path_error(base, full):
+                continue
             files.append(full.relative_to(base))
 
     files.sort()
